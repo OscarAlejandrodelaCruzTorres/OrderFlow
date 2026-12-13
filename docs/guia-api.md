@@ -54,7 +54,7 @@ Respuesta:
 | --- | --- |
 | 200 | lectura o actualización que devuelve cuerpo |
 | 201 | creación; header `Location` al recurso nuevo |
-| 202 | operación larga aceptada; `Location` a `/api/v1/operations/{id}` |
+| 202 | operación larga aceptada; `Location` a `/api/v1/operations/{id}` (excepción: el alta de tenants apunta a `/api/admin/tenants/{id}/status`) |
 | 204 | éxito sin cuerpo |
 | 400 | entrada mal formada o inválida (validación de formato, parámetros fuera de rango) |
 | 401 | sin token o token inválido |
@@ -70,6 +70,8 @@ Respuesta:
 - `ETag` en recursos editables (derivado de `rowversion`).
 - `If-Match` **obligatorio** en `PUT`/`PATCH` de órdenes; sin él → 428 o 412 según se decida en F6.
 - `Idempotency-Key` en `POST /api/v1/orders`: misma clave y mismo cuerpo → misma respuesta, sin duplicar.
+- `Idempotency-Key` en `POST /api/admin/tenants`: la clave es el Id de `Tenant__c` de Salesforce y no expira; misma
+  clave con otro cuerpo → 422.
 - `Location` en 201 y 202.
 - `Deprecation` y `Sunset` en endpoints de versiones en retiro.
 - `traceresponse` en **toda** respuesta, exitosa o no: el id W3C del request (`00-<trace-id>-<span-id>-<flags>`), el

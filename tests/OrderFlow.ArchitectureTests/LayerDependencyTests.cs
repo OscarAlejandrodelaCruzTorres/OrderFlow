@@ -17,6 +17,7 @@ namespace OrderFlow.ArchitectureTests;
 public sealed class LayerDependencyTests
 {
     // By name, not typeof(...): Domain has no types yet to name.
+    private static readonly Assembly SharedKernelAssembly = Assembly.Load("OrderFlow.SharedKernel");
     private static readonly Assembly DomainAssembly = Assembly.Load("OrderFlow.Domain");
     private static readonly Assembly ApplicationAssembly = Assembly.Load("OrderFlow.Application");
     private static readonly Assembly InfrastructureAssembly = Assembly.Load("OrderFlow.Infrastructure");
@@ -26,8 +27,11 @@ public sealed class LayerDependencyTests
     // Built once and shared by every test: loading and analysing the assemblies is the expensive part.
     // Declared after the assemblies because static fields initialise in the order they appear.
     private static readonly Architecture Architecture = new ArchLoader()
-        .LoadAssemblies(DomainAssembly, ApplicationAssembly, InfrastructureAssembly, CompositionAssembly, ApiAssembly)
+        .LoadAssemblies(SharedKernelAssembly, DomainAssembly, ApplicationAssembly, InfrastructureAssembly, CompositionAssembly, ApiAssembly)
         .Build();
+
+    private static readonly IObjectProvider<IType> SharedKernel =
+    Types().That().ResideInAssembly(SharedKernelAssembly).As("SharedKernel");
 
     private static readonly IObjectProvider<IType> Domain =
         Types().That().ResideInAssembly(DomainAssembly).As("Domain");
@@ -51,8 +55,6 @@ public sealed class LayerDependencyTests
             .AndShould().NotDependOnAny(Infrastructure)
             .AndShould().NotDependOnAny(Composition)
             .AndShould().NotDependOnAny(Api)
-            // Domain has no types until F2; remove this then so the rule must check something again.
-            .WithoutRequiringPositiveResults()
             .Check(Architecture);
 
     [Fact]
@@ -65,5 +67,20 @@ public sealed class LayerDependencyTests
     public void ApiDoesNotDependOnInfrastructure() =>
         Types().That().Are(Api)
             .Should().NotDependOnAny(Infrastructure)
+            .Check(Architecture);
+
+    [Fact]
+    public void SharedKernelDependsOnNoOtherLayer() =>
+    Types().That().Are(SharedKernel)
+        .Should().NotDependOnAny(Application)
+        .AndShould().NotDependOnAny(Infrastructure)
+        .AndShould().NotDependOnAny(Composition)
+        .AndShould().NotDependOnAny(Api)
+        .Check(Architecture);
+
+    [Fact]
+    public void ApiDoesNotDependOnDomain() =>
+        Types().That().Are(Api)
+            .Should().NotDependOnAny(Domain)
             .Check(Architecture);
 }

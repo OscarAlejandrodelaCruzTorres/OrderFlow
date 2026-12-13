@@ -27,8 +27,10 @@ Estados: **Propuesto** · **Aceptado** · **Reemplazado** · **Descartado**.
 | 016 | Mantener .NET 10 (LTS); no migrar a .NET 11 por ahora | Descartado (la migración) | 2026-11-10 |
 | 017 | Composition root en su propio proyecto (`OrderFlow.Composition`); ajusta el ADR 001 | Aceptado | 2026-11-14 |
 | 018 | El trace id viaja en todas las respuestas (header `traceresponse`) | Propuesto | 2026-11-15 |
+| 019 | Tenants con `Id` int interno y `PublicId` Guid externo, generado en el dominio | Propuesto | 2026-11-21 |
+| 020 | Proyecto `OrderFlow.SharedKernel`: la API traduce excepciones del dominio sin referenciar Domain; ajusta el ADR 001 | Propuesto | 2026-11-27 |
 
-El texto de los ADR 001–015 está resumido en `docs/ARQUITECTURA.md`, sección 3; los ADR 016 a 018 están completos abajo. Al cerrar cada fase se completan aquí
+El texto de los ADR 001–015 está resumido en `docs/ARQUITECTURA.md`, sección 3; los ADR 016 a 020 están completos abajo. Al cerrar cada fase se completan aquí
 los que esa fase haya puesto a prueba, con lo aprendido.
 
 ---
@@ -55,6 +57,83 @@ Lo que se eligió, en una o dos frases claras.
 - Lo que cuesta o complica.
 - Lo que cambia en el código, las pruebas o la operación.
 ```
+
+## ADR-020 · Proyecto `OrderFlow.SharedKernel`: la API traduce excepciones del dominio sin referenciar Domain
+Estado: Propuesto (pendiente de la revisión del arquitecto; ajusta el ADR 001) · Fecha: 2026-11-27 · Fase: F1
+
+### Contexto
+`CatalogTenant.Create` lanza `DomainValidationException`, y en F4 la API debe traducirla a un 400 con un
+`IExceptionHandler` propio, sin tocar el `GlobalExceptionHandler`. Para eso la API necesita ver el tipo. Una referencia
+Api → Domain lo permite, pero expone **todos** los tipos públicos de Domain: un controller podría recibir o regresar una
+entidad (expone el `Id` interno del ADR-019, permite *over-posting* y acopla el contrato a la base). Mover la excepción a
+Application no sirve: Domain no puede referenciar a Application.
+
+### Decisión
+Un proyecto nuevo, `OrderFlow.SharedKernel`, sin dependencias, con los tipos que comparten todas las capas; hoy solo
+`DomainValidationException` (namespace `OrderFlow.SharedKernel.Exceptions`). Domain lo referencia y lo lanza; la API lo
+referencia **en lugar de** Domain. Las entidades no existen para la API: ni compilan ni aparecen en el IntelliSense.
+
+### Alternativas consideradas
+- Referencia Api → Domain + prueba de arquitectura que solo permite el namespace de excepciones: sin proyecto nuevo, pero
+  la garantía llega al correr las pruebas, no al compilar.
+- Mover la excepción a Application: Domain no puede verla.
+- Atrapar la excepción en Application y relanzar otra propia: duplica el tipo y el diccionario sin ganar nada.
+
+### Consecuencias
+- La garantía la da el compilador. Además, si un servicio de Application regresara una entidad, el controller no podría
+  usarla sin la referencia a Domain.
+- Un proyecto más (el ADR 001 rechazó `Contracts` por no justificarse; este sí protege una frontera). Solo entran tipos
+  sin dependencias que todas las capas necesitan; nada de lógica ni entidades.
+- Pruebas de arquitectura: SharedKernel no depende de ninguna capa; Api no depende de Domain.
+- Las excepciones de casos de uso (`NotFoundException`, `ConflictException`) viven en Application, la capa que detecta
+  el problema; la API las ve porque ya referencia Application.
+
+## ADR-019 · Tenants con `Id` int interno y `PublicId` Guid externo, generado en el dominio
+Estado: Propuesto (pendiente de la revisión del arquitecto) · Fecha: 2026-11-21 · Fase: F1
+
+### Contexto
+El id del tenant cumple dos papeles que piden tipos distintos. **Dentro**, `TenantId` va en cada fila y cada índice de
+la base compartida (FKs compuestas, RLS con `SESSION_CONTEXT`), así que su tamaño se multiplica por todas las tablas.
+**Fuera**, viaja en URLs, en respuestas, en eventos y en Salesforce (`External_Tenant_Id__c`, Text(36), sección 6.1):
+un int secuencial expuesto revela cuántos clientes hay y se puede enumerar (`/tenants/1`, `/tenants/2`…). Además, el
+alta idempotente y el Outbox necesitan conocer el id público **antes** de guardar.
+
+### Decisión
+`CatalogTenant` tiene dos identificadores:
+- `Id` (int, identity, PK clustered): solo interno; es el `TenantId` de todas las tablas, de RLS y de los joins.
+- `PublicId` (Guid v4, índice único nonclustered): el único que sale de la API. Lo genera el dominio en `Create` con
+  `Guid.NewGuid()`, así que la entidad nace con su identidad pública antes de tocar la base.
+
+La API recibe el `PublicId`, lo resuelve una vez al `Id` (el middleware de tenant lo guarda en caché) y de ahí para
+adentro todo usa el int. El `tenantId` del contrato con Salesforce **es** el `PublicId`.
+
+### Alternativas consideradas
+- Solo int: índices pequeños, pero enumerable y obliga a guardar antes de conocer el id (el alta idempotente y el
+  Outbox lo necesitan antes).
+- Solo Guid como PK: no enumerable, pero 16 bytes en cada fila e índice de la base compartida; como clustered fragmenta
+  si no es secuencial, y SQL Server ordena `uniqueidentifier` distinto a como .NET genera los v7.
+- Guid generado por la base (`NEWSEQUENTIALID()`): solo se conoce después del insert; mismo problema que el int.
+- Slug como id externo: es legible pero puede cambiar (renombrar al cliente); un id no debe cambiar nunca.
+- `Guid.CreateVersion7()` "para que sea secuencial": SQL Server ordena `uniqueidentifier` priorizando los últimos
+  bytes, así que un v7 no queda secuencial en el índice; además expone el momento de creación dentro del id público.
+  Con el int como clustered, un v4 solo fragmenta su propio índice, un costo aceptable.
+
+### Consecuencias
+- Índices de la base compartida con `TenantId` de 4 bytes; el id público no se puede adivinar.
+- Toda ruta, DTO y evento usa `PublicId`; el `Id` int no aparece en ningún contrato (lo verifica una prueba del
+  OpenAPI o de los DTOs en F4).
+- Una búsqueda extra por `PublicId` en la frontera, cubierta por el índice único y la caché del middleware.
+- En F1: propiedad `PublicId` en `CatalogTenant` y `UNIQUE` en `catalog.Tenants`.
+- **Integraciones solo con ids públicos.** El `Id` del tenant vive en el catálogo y no cambia, pero si un tenant pasa
+  de la base compartida a una dedicada, los ids de sus datos de negocio sí cambian (cada base tiene su propia
+  secuencia). Salesforce, el Outbox y cualquier integración referencian `PublicId` o ids de negocio (`OrderNumber`),
+  nunca un int. Mover un tenant entre modelos no está planeado todavía; esta regla lo deja posible.
+- **Tipos de llave en F2:** `TenantId` int; `bigint` para el `Id` de las tablas que crecen con todos los tenants juntos
+  (`Orders`, `OrderItems`, `OrderStatusHistory`, `InventoryMovements`, `AuditLog`): 8 bytes contra 16 del Guid y sin
+  el límite de ~2,100 millones del int. Los catálogos pequeños (categorías, estados) siguen en int. Las entidades que
+  se expongan (clientes, productos) se evalúan en F2 con el mismo criterio de `PublicId`.
+- Un `bigint` nunca sale en el JSON: JavaScript pierde precisión arriba de 2^53 y Angular leería un id equivocado.
+  Otra razón para exponer solo ids públicos.
 
 ## ADR-018 · El trace id viaja en todas las respuestas (header `traceresponse`)
 Estado: Propuesto (pendiente de la revisión del arquitecto) · Fecha: 2026-11-15 · Fase: F0

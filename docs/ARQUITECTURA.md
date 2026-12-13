@@ -1,7 +1,7 @@
 # OrderFlow — Arquitectura y plan de trabajo
 
 Documento de referencia del proyecto. Lo leen los agentes al empezar cada fase y lo actualiza docs-keeper cuando una
-decisión cambia. Versión 7 · 2026-11-08.
+decisión cambia. Versión 8 · 2026-11-21 (propuesta: ritmo nuevo y dependencias con ConsultPro).
 
 ---
 
@@ -86,7 +86,8 @@ Observaciones sobre Shop (no se copian tal cual):
    `OrderFlow.Application` (servicios, validadores, interfaces como `ITenantContext`, `IPermissionService`, y los
    Request/Response en su carpeta `Contracts/`) ·
    `OrderFlow.Infrastructure` (DbContexts, configuraciones, migraciones, repositorios, tenancy, aprovisionamiento) ·
-   `OrderFlow.Api` (host). Cada capa expone un `AddXxx()`; el host llama uno solo (`AddOrderFlow()`, del proyecto
+   `OrderFlow.Api` (host) · `OrderFlow.SharedKernel` (tipos sin dependencias que comparten todas las capas, como
+   `DomainValidationException`; la API lo referencia en lugar de Domain, ADR-020). Cada capa expone un `AddXxx()`; el host llama uno solo (`AddOrderFlow()`, del proyecto
    `OrderFlow.Composition`, que une Application e Infrastructure; ver ADR-017 en `docs/decisiones.md`) y tiene
    `DisableTransitiveProjectReferences`. Pruebas: `OrderFlow.UnitTests`, `OrderFlow.IntegrationTests`,
    `OrderFlow.ArchitectureTests`. Configuración común en `Directory.Build.props` y versiones en `Directory.Packages.props`.
@@ -242,10 +243,12 @@ Entra (administrador = tu cuenta); regla de firewall para tu IP; bases free tier
 `OrderFlowCF_Shared` con "pausar al agotar"; todo definido en `infra/main.bicep` y desplegado con
 `az deployment group create`. Alerta de pronóstico en el presupuesto y alerta en *Free amount remaining*. MCP
 `sqlserver-azure` registrado en Claude Code.
-**Código:** `CatalogTenant`, `CatalogDbContext` + configuración Fluent, cadena con `Authentication=Active Directory
+**Código:** `CatalogTenant` con `Status` (`TenantStatus`, adelantado a F1 el 2026-11-27: estado inicial por modelo y reglas de `Activate()`/`Deactivate()`, ver F4) y `DomainConflictException` en el SharedKernel, `CatalogDbContext` + configuración Fluent, cadena con `Authentication=Active Directory
 Default`, `EnableRetryOnFailure` y timeout de 60 s; primera migración aplicada a `OrderFlowCF_Catalog` en Azure;
-primera prueba de integración con Testcontainers (local).
-*Listo cuando:* `catalog.Tenants` en Azure tiene PK, UNIQUE de slug, CHECK de formato, defaults y rowversion (verificado
+primera prueba de integración con Testcontainers (local). Con los primeros tipos en `OrderFlow.Domain`, se quita
+`.WithoutRequiringPositiveResults()` de la regla de Domain en `LayerDependencyTests`, para que vuelva a verificar algo.
+`DomainValidationException` vive en `OrderFlow.SharedKernel` desde que nace (ADR-020), con sus dos pruebas de arquitectura.
+*Listo cuando:* `catalog.Tenants` en Azure tiene PK, UNIQUE de slug y de `PublicId` (ADR-019), CHECK de formato, defaults y rowversion (verificado
 con el MCP `sqlserver-azure`); la migración se aplicó desde tu PC **sin ninguna contraseña**; borrar el resource group y
 volver a desplegar los Bicep recrea servidor y bases; la prueba de integración aplica la migración en un contenedor
 vacío; y el costo del mes sigue en 0.
@@ -254,11 +257,16 @@ Estimado: 12–15 horas (incluye el arranque de Azure).
 #### F2 — Esquema del tenant Code First
 OrderStatuses, TenantOrderCounters, Categories, Customers, Products (temporal), Orders, OrderItems, OrderStatusHistory,
 InventoryMovementTypes, InventoryMovements, AuditLog. FKs compuestas con `TenantId`, índices únicos y filtrados,
-columnas calculadas persistidas, datos de referencia con `HasData`, tipos de fecha y dinero según ADR 2. Migración con
+columnas calculadas persistidas, datos de referencia con `HasData`, tipos de fecha y dinero según ADR 2, y de llaves según ADR-019 (`bigint` en las tablas de alto volumen). Migración con
 RLS, procedimiento del contador y trigger de inmutabilidad del ledger (`HasTrigger` solo ahí).
 **Modelo de dominio rico (ADR 12):** `Order` con `AddItem`, `RemoveItem` y `ChangeStatus`; máquina de estados;
 `Product` con ajuste de existencia que produce el movimiento de ledger; constructores y setters que impiden estados
 inválidos. Pruebas unitarias del dominio para cada regla RN-xx disponible, sin base de datos.
+**Errores del dominio:** cuando `Product` y `Order` repitan el patrón de `CatalogTenant.Create` (juntar los errores por
+campo y lanzar `DomainValidationException`), se extrae una clase `DomainErrors` en Domain (`When(condición, campo,
+mensaje)` + `ThrowIfAny()`): regla de tres, no antes. Las precondiciones que solo pueden fallar por un bug (un argumento
+null) usan los *throw helpers* de .NET (`ArgumentNullException.ThrowIfNull`, `ArgumentOutOfRangeException.ThrowIf…`),
+sin paquete de guard clauses.
 Además: **generador de datos de demostración** con Bogus (proyecto o herramienta `OrderFlow.Seeder`): por tenant,
 volumen configurable (p. ej. 500 clientes, 200 productos, 5 000 órdenes con líneas y movimientos coherentes), semilla
 fija para que sea reproducible; nunca corre en producción.
@@ -268,7 +276,7 @@ diferencias explicadas (las esperadas:
 los triggers de total, stock e historial ya no existen porque su lógica pasó al dominio); las pruebas de integración
 verifican RLS, constraints y la inmutabilidad del ledger; las pruebas unitarias cubren total, transiciones y movimientos;
 y el generador llena un tenant de prueba **usando los métodos del dominio**, respetando todas las reglas.
-⚠ F2 y F3 son el tramo donde más fácil es perfeccionar en lugar de avanzar: si F2 pasa de 2.5 semanas, se recorta.
+⚠ F2 y F3 son el tramo donde más fácil es perfeccionar en lugar de avanzar: si F2 pasa de 25 horas, se recorta.
 
 #### F3 — Tenancy en tiempo de ejecución (base compartida) e identidad
 **Decisión de identidad (ADR 13):** elegir proveedor, levantarlo (si es Keycloak, en el docker-compose) y documentar
@@ -300,6 +308,9 @@ elegido funciona de punta a punta; token sin tenant o con tenant inactivo → 40
 3. **Desarrollo y pruebas sin el proveedor:** `dotnet user-jwts create --role TenantUser --claim tenant=acme` (y otro con
    `tenant=globex`) para probar aislamiento en local; las pruebas de integración usan tokens firmados localmente y nunca
    llaman al proveedor real.
+4. **Máquina a máquina (ConsultPro, sección 6.1):** Salesforce llama a la API con *client credentials*, sin usuario. El
+   ADR 13 confirma que el tenant de Entra elegido emite tokens de aplicación con *app roles* (`Tenants.Provision`); si
+   el tenant externo no lo permite, la app de Salesforce se registra en el tenant de trabajo.
 
 #### F4 — Tenants dedicados y ciclo de vida por endpoint
 **Enrutamiento a bases dedicadas:** la cadena de `TenantDbContext` se elige según el modelo del tenant en el catálogo;
@@ -308,13 +319,32 @@ las pruebas de aislamiento de F3 se repiten con un tenant dedicado.
 (Basic), espera a que la base esté en línea (operación asíncrona, de ahí el 202) y luego aplica `MigrateAsync` y la
 semilla. La identidad de aprovisionamiento tiene `##MS_DatabaseManager##` en el servidor; la de la app no.
 `POST /api/admin/tenants` (compartido o dedicado; dedicado responde **202** con operación consultable; idempotente por
-slug), `POST /api/admin/tenants/migrate` (202, todas las bases pendientes), `GET /api/v1/operations/{id}`,
+`Idempotency-Key`), `POST /api/admin/tenants/migrate` (202, todas las bases pendientes), `GET /api/v1/operations/{id}`,
 `GET /api/admin/tenants`, desactivar, **exportar datos del tenant**, **dar de baja** (archivar o eliminar su base con
 confirmación explícita). Cadena de administración separada. Health por tenant.
+**Errores del dominio en la API:** `DomainValidationExceptionHandler` (`IExceptionHandler`) traduce
+`DomainValidationException` a un `ValidationProblemDetails` 400, con la misma forma que un error de validación del DTO;
+se registra **antes** del `GlobalExceptionHandler` y no se registra como error en el log. La API ve la excepción por
+`OrderFlow.SharedKernel` (ADR-020), nunca por Domain: las entidades no llegan a un controller.
+**Para ConsultPro (Salesforce, sección 6.1):** `GET /api/admin/tenants/{id}/status` con el estado de aprovisionamiento
+(`Requested`, `Provisioning`, `Active`, `Failed`, `Inactive`, con el motivo si es `Failed`) y la salud del tenant; lo
+consultan el Queueable de Salesforce después del 202 y, más adelante, la action de Agentforce. El alta acepta
+`Idempotency-Key` y la guarda en una columna nueva del catálogo (`ExternalReference`, índice único filtrado). **Estado del tenant (diseñado el 2026-11-27; enum, estado inicial, `Activate`/`Deactivate` y `DomainConflictException`
+implementados en F1):** `TenantStatus` (`Requested = 1`, `Provisioning`, `Active`, `Failed`, `Inactive`, sin 0, nombres exactos del contrato)
+reemplaza a `IsActive` (que puede quedar calculada, sin columna). Compartido nace `Active`; dedicado, `Requested`.
+`Activate()`/`Deactivate()`: mismo estado = no-op (reintentos seguros); desde `Requested`, `Provisioning` o `Failed`
+lanzan `DomainConflictException` (SharedKernel, reutilizable en las transiciones de órdenes de F6), que un
+`DomainConflictExceptionHandler` traduce a 409 (este handler sí es de F4). F4 agrega las transiciones del aprovisionamiento (`Requested → Provisioning →
+Active` o `Failed`, con el motivo). El contrato
+completo está en la sección 6.1. El alta y el estado aceptan, además de `PlatformAdmin`, un
+token de aplicación con el app role `Tenants.Provision` (mínimo privilegio: no migra, no exporta, no da de baja). Se
+prueba con tokens locales; el registro real en Entra llega en F12a. El OpenAPI de estas dos rutas se congela al cerrar
+F4: es el contrato del mock de Salesforce.
 *Listo cuando:* crear un tenant dedicado por la API deja una base idéntica a la plantilla (0 diferencias), un usuario
 de ese tenant opera contra su propia base con el mismo comportamiento que uno compartido, repetir la llamada no duplica
 nada, la base dedicada quedó en el SKU Basic (no en el de por defecto), y la baja de un tenant de prueba deja su
-exportación, ninguna fila suya en la base compartida y su base eliminada de Azure.
+exportación, ninguna fila suya en la base compartida y su base eliminada de Azure; y un token con solo
+`Tenants.Provision` crea un tenant y consulta su estado, pero recibe 403 en migrar, exportar y dar de baja.
 
 #### F5 — Lecturas
 Categorías, productos (incluido historial temporal), clientes, órdenes con detalle. Sobre de paginación, filtros, orden
@@ -335,6 +365,8 @@ permiso (403) y reintento con la misma `Idempotency-Key` (misma respuesta, sin d
 ### Bloque 2 — Profundización
 
 #### F7 — Auditoría y eventos
+*Se adelanta al inicio del Bloque 2 (justo después de F12a) porque el envío de uso a Salesforce depende del Outbox; sección 6.1.*
+*Incluye el registro de accesos por usuario y mes (`UserMonthlyAccess`) para el MAU que pide Salesforce.*
 `SaveChangesInterceptor` → `AuditLog`; Outbox en la misma transacción; `BackgroundService` que la despacha.
 *Listo cuando:* crear y modificar una orden deja auditoría y un evento despachado.
 
@@ -395,6 +427,9 @@ en un ADR con costo y alternativas). Recomendación inicial: el asistente (1) m�
   modelo o de prompt.
 
 #### F12 — Azure (paso 12 acordado, ADR 14)
+*Se divide por ConsultPro (sección 6.1):* **F12a** (primera fase del Bloque 2) = pasos 2, 4, 5 y 7 en su versión mínima,
+con URL pública; **F12b** (después de F7) = paso 6 con la Function de uso mensual; el paso 8 va enseguida, junto con F10;
+lo demás (Blob Storage, exportaciones, dashboard por tenant) queda al final del Bloque 2.
 1. **Fundamentos:** el resource group, el presupuesto y el servidor de Azure SQL ya existen desde F1; los Bicep de
    `infra/` crecen con el resto de los recursos.
 2. **Identidad:** Managed Identity para la API y la Function; asignaciones RBAC mínimas; `DefaultAzureCredential` en
@@ -430,11 +465,44 @@ del esquema; una consulta demasiado profunda o compleja se rechaza; y `docs/deci
 REST vs GraphQL en OrderFlow (qué ganó cada uno, en qué caso adoptarías GraphQL y por qué no es la API principal).
 Estimado: 12–15 horas. Se agenda después del Bloque 1, o antes si una vacante concreta lo pide.
 
+**Parte 2 (opcional; requiere F6): mutations.** Dos o tres mutations representativas (`createCustomer`,
+`addOrderItem`, `cancelOrder`) que llaman a los **mismos servicios de escritura de `Application`**: GraphQL es otra
+puerta, no otra lógica. Se practica: errores tipados en el payload (*mutation conventions* de Hot Chocolate) en lugar de
+códigos HTTP, `idempotencyKey` como argumento, concurrencia con un argumento `version` y error de conflicto, y las mismas
+políticas de autorización y aislamiento por tenant. *Listo cuando:* una regla de negocio violada, una transición
+inválida y un conflicto de versión llegan como errores tipados; repetir la mutation con la misma `idempotencyKey` no
+duplica; y el ADR de comparación REST vs GraphQL se completa con lectura **y** escritura. Estimado: 8–10 horas.
+
+### Lab MediatR (opcional; requiere F6)
+El ADR 11 deja fuera MediatR del núcleo; este laboratorio es para conocerlo con evidencia, porque aparece en muchas
+vacantes y proyectos existentes. En una rama `lab/mediatr`, dos casos de uso (una lectura y una escritura) con comandos,
+queries, handlers y un *pipeline behavior* (logging o validación), comparados con los servicios actuales. Se revisa la
+licencia vigente antes de empezar (desde la v13 es comercial, con edición Community).
+*Listo cuando:* los dos casos de uso funcionan con MediatR con las mismas pruebas que los servicios, y
+`docs/decisiones.md` registra la comparación: indirección, pruebas, behaviors frente a middlewares y filtros, licencia,
+y en qué escenario lo adoptarías. No se mezcla a `main`. Estimado: 6–8 horas.
+
 ### Bloque opcional (cuando el núcleo esté sólido)
 - Cuotas por tenant (vecino ruidoso) y feature flags por tenant (Microsoft.FeatureManagement).
 - Webhooks para tenants, firmados y con reintentos, alimentados por el Outbox.
 - Exportaciones grandes en segundo plano (CSV/Excel) y streaming con `IAsyncEnumerable`.
 - SLOs con alertas y correlación hacia servicios externos.
+
+**Candidatas anotadas en el repaso de F0 y en F1 (2026-11-18; ninguna está aceptada).** Se deciden cuando el núcleo
+esté terminado, con un ADR si se aceptan. No entran al Bloque 1: su alcance ya está fijado (sección 6).
+
+| Idea | Qué aporta | Encaja en |
+| --- | --- | --- |
+| *Value objects* (`Currency`, `Slug`) y `Money` (monto + moneda) | reglas en un solo lugar y tipos que el compilador distingue; `Money` impide sumar monedas distintas. Se introducen cuando la regla se repita, no antes (en F1 basta un `string` validado en `Create`) | F2 o F6, con *complex types* o *value converters* de EF |
+| Monedas permitidas en el catálogo | tabla `catalog.Currencies` (`Code` char(3) PK, `Name`, `IsActive`) con FK desde `Tenants`; el dominio valida la forma, el servicio de alta valida contra las monedas activas (con caché que se invalida) y la FK es la última red. Endpoints `GET/POST /api/admin/currencies` y `/{code}/activate`·`/deactivate`, sin DELETE. Debe coincidir con la multimoneda de Salesforce (M24) | **decidido para F1, en el paso del `CatalogDbContext`** (2026-11-27): ahí se crea `Currency` como value object con value converter, la tabla y la FK; los endpoints, en F4 |
+| Azure API Management delante de la API | políticas, cuotas y suscripciones en el gateway; conecta la experiencia en MuleSoft (API-led) con .NET y Azure | después de F12 |
+| Tiempo real con SignalR | el estado de un pedido o del alta de un tenant dedicado (202) en vivo en Angular | junto con A5 |
+| Pruebas end-to-end con Playwright en Angular | flujos completos (login, lista, alta) contra la API real | después de A1 |
+| Cliente móvil con .NET MAUI | login con MSAL (Authorization Code + PKCE), lista de órdenes y alta de una orden; opcional, modo offline que sincroniza con `Idempotency-Key` y `ETag`. Cliente C# **generado del OpenAPI** (Kiota o NSwag), no un proyecto `Contracts` compartido. Obliga a tomar en serio el versionado (`Deprecation`/`Sunset`): una app móvil no se actualiza cuando uno quiere. Con web y móvil pidiendo formas distintas de los datos, se reevalúa GraphQL para las lecturas con la evidencia del laboratorio | después de A3 y F6 |
+
+Las otras candidatas están en su fase: el correo del Outbox (F7) y la telemetría desde el navegador (carril Angular).
+Pendiente para F12a: `UseForwardedHeaders` (al menos `XForwardedProto`, confiando solo en la red del proxy) cuando la API
+corra detrás del balanceador de Azure.
 
 ## 5. Carril Angular (en paralelo al backend)
 
@@ -456,43 +524,133 @@ API respeta el flag de muestreo que llega de internet. Encaja después de A1, ya
 
 ## 6. Calendario y práctica de entrevistas
 
-**Ritmo: 10 horas por semana**, a partir del lunes 9 de noviembre de 2026. Sugerencia de reparto: dos sesiones
-entre semana de 2 horas (una para escribir código, otra para revisión y práctica de entrevista) y un bloque de 6 horas
-el fin de semana para lo más pesado de cada fase.
+**Ritmo (desde el 23 de noviembre de 2026): unas 3 horas por semana para OrderFlow**, en bloques de 1–1.5 horas,
+alternando con el curso de Salesforce (ConsultPro). Sin fecha límite externa: el ritmo lo marca la constancia, y las
+fechas de dependencia con Salesforce (sección 6.1) sirven de referencia.
 
-**Objetivo del Bloque 1:** F0–F6 (incluida F0.5), Angular A0–A2 y el README de portafolio con demo, **≈ 160–170 horas,
-terminando a mediados de marzo de 2027**. A3–A4 pasan al inicio del Bloque 2. (Versión 7: el arranque de Azure en F1
-suma unas 5 horas y las fiestas se calculan a medio ritmo; por eso el cierre se mueve dos semanas.)
+| Día | Bloque | Proyecto |
+| --- | --- | --- |
+| Lunes | 1–1.5 h | Salesforce: lección + lab |
+| Martes | 1–1.5 h | OrderFlow: fase de la API |
+| Miércoles | 1–1.5 h | Salesforce: lab + preguntas de examen |
+| Jueves | 1–1.5 h | OrderFlow: continuar + pruebas |
+| Viernes | ligero | Salesforce: Trailhead o repaso; **OrderFlow si va atrasado contra la sección 6.1 o si una tarea necesita un bloque largo** (un despliegue de Bicep, una migración con su prueba) |
+| Sábado | — | familia |
+| Domingo | 1 h | repaso de la semana, commits y bitácora de los dos proyectos |
 
-| Semanas | Fechas | Fase | Entregable |
+**Bloque 1:** F0–F6 (incluida F0.5), Angular A0–A2, README de portafolio con demo y CI mínimo. F0 y F0.5 están
+terminadas y F1 va a la mitad (Azure listo, falta el código del catálogo). **Quedan ≈ 150 horas: cierre estimado en
+diciembre de 2027.** A3–A4 pasan al inicio del Bloque 2.
+
+| Fase | Horas restantes | Termina (estimado) | Entregable |
 | --- | --- | --- | --- |
-| 1–2 | 9 – 22 nov | F0 | host completo, guía de estilo de la API, README inicial, repo en GitHub |
-| 3–4 | 23 nov – 6 dic | F0.5 + F1 | casos de uso con reglas RN-xx; Azure SQL con Bicep; catálogo creado por migración |
-| 5–6 | 7 – 20 dic | F2 | esquema por migraciones en Azure, RLS probada, modelo de dominio con sus reglas, generador |
-| 7–9 | 21 dic – 10 ene | F3 | proveedor de identidad, tenancy (base compartida) y permisos (semanas 7–8 a medio ritmo por fiestas) |
-| 10 | 11 – 17 ene | A0 | proyecto Angular base |
-| 11–12 | 18 – 31 ene | F4 | tenants dedicados en Azure con SKU explícito; alta, migración, exportación y baja |
-| 13–14 | 1 – 14 feb | F5 + A1 | lecturas con volumen real; login y manejo de errores en Angular |
-| 15–17 | 15 feb – 7 mar | F6 | escrituras, reglas de negocio, concurrencia, idempotencia |
-| 18 | 8 – 14 mar | A2 + portafolio | cliente TypeScript generado y una lista; README final y video demo |
+| F1 (resto) | 6–8 | mediados de diciembre de 2026 | `CatalogTenant`, `CatalogDbContext`, migración en Azure, prueba de integración |
+| F2 | 20 | febrero de 2027 | esquema por migraciones en Azure, RLS probada, modelo de dominio con sus reglas, generador |
+| F3 | 25 | abril de 2027 | proveedor de identidad, tenancy (base compartida) y permisos |
+| A0 | 10 | mayo de 2027 | proyecto Angular base |
+| F4 | 24 | julio de 2027 | tenants dedicados en Azure; alta idempotente, estado, migración, exportación y baja (incluye lo de ConsultPro) |
+| F5 + A1 | 20 | septiembre de 2027 | lecturas con volumen real; login y manejo de errores en Angular |
+| F6 | 30 | noviembre de 2027 | escrituras, reglas de negocio, concurrencia, idempotencia |
+| A2 + portafolio + CI mínimo | 13 | diciembre de 2027 | cliente TypeScript generado y una lista; README final y video demo; GitHub Actions con build y pruebas |
+
+Las fechas suponen fiestas a medio ritmo (diciembre y Semana Santa). Son estimaciones: el domingo se compara el avance
+contra esta tabla.
 
 **Hitos:**
-- **Fin de la semana 9 (≈ 10 ene): reactivar postulaciones.** Con F0–F3 terminadas ya hay una historia de entrevista
-  fuerte (Code First, dominio rico con sus reglas probadas, multi-tenant con RLS, identidad real, pruebas contra SQL
-  Server real, base en Azure SQL con Entra y Bicep, MCP y agentes). Actualizar CV y LinkedIn en la semana 10 y
-  postular desde la semana 11, en paralelo al proyecto. Si una vacante buena aparece antes, se postula: la historia de
-  F0–F2 ya es sólida.
-- **Fin de la semana 18 (≈ 14 mar): Bloque 1 cerrado** y portafolio publicado.
-- **Bloque 2 + A3–A6:** ≈ 130–160 horas más; al mismo ritmo, de mediados de marzo a julio–agosto de 2027.
+- **Postulaciones: sin fecha fija** (no hay prisa por cambiar de trabajo). Requisito mínimo recomendado: F3 terminada
+  (≈ abril de 2027), cuando ya hay una historia de entrevista fuerte (Code First, dominio rico con sus reglas probadas,
+  multi-tenant con RLS, identidad real, pruebas contra SQL Server real, Azure SQL con Entra y Bicep, MCP y agentes).
+  Si una vacante buena aparece antes, se postula.
+- **Diciembre de 2027: Bloque 1 cerrado** y portafolio publicado.
+- **Bloque 2 + A3–A6:** ≈ 130–160 horas más; a este ritmo, de 2028 en adelante. Sus primeras fases siguen el orden
+  de la sección 6.1 (ConsultPro).
 
-**Reglas del calendario:** si una fase se pasa más de una semana de lo previsto, se revisa el alcance de esa fase (no se
-sacrifica el ritual de entrevista ni las pruebas para alcanzar la fecha). Una semana perdida por trabajo se recorre
-completa; no se compensa con semanas de 20 horas.
+**Reglas del calendario:** si una fase se pasa más del 30 % de sus horas estimadas, se revisa el alcance de esa fase
+(no se sacrifica el ritual de entrevista ni las pruebas para alcanzar la fecha). Una semana perdida por trabajo o
+familia se recorre completa; no se compensa con sesiones extra.
 - **Cada fase arranca** con las preguntas de entrevista que da el agente, contestadas **en voz alta y en inglés** antes
   de escribir código.
 - **Cada fase cierra** con 30 minutos de "explica lo que construiste" en inglés, como en una entrevista: qué, por qué,
   qué alternativas descartaste. Las respuestas buenas se guardan en `docs/entrevista.md` como guía de estudio.
 - **Al menos una tarea por fase se escribe sin ayuda y con reloj**, como práctica de live coding; después se revisa.
+
+### 6.1 Dependencias con ConsultPro (Salesforce)
+
+*(Versión 8, 2026-11-21; propuesta, pendiente de revisión del arquitecto.)* OrderFlow y ConsultPro son un solo sistema:
+Salesforce vende, aprovisiona, factura y da soporte; OrderFlow opera el producto. El curso de Salesforce usa mocks hasta
+su módulo M13. Fechas estimadas al ritmo de la semana tipo (sección 6): unas 3 h por semana para OrderFlow y unas
+3.5 h para Salesforce. Las fechas de Salesforce son estimación de este documento; **manda el calendario del curso.**
+**El orden del Bloque 1 no cambia:** lo de ConsultPro entra en F4, en el cierre del Bloque 1 (CI mínimo) o al inicio
+del Bloque 2.
+
+| Pieza | Fase de OrderFlow | Lista (estimado) | Salesforce la necesita (estimado) | Holgura |
+| --- | --- | --- | --- | --- |
+| Contrato OpenAPI de alta y estado | F4 | julio de 2027 | M11 · octubre de 2027 | ≈ 3 meses |
+| `POST /api/admin/tenants` idempotente (`Idempotency-Key`) | F4 (ya planeado) | julio de 2027 | M13 · enero de 2028 | ≈ 6 meses |
+| `GET /api/admin/tenants/{id}/status` | F4 (nuevo) | julio de 2027 | M13 · enero de 2028; estable para M20 (junio de 2028) | ≈ 6 meses |
+| Pipeline de CI propio (build y pruebas) | CI mínimo al cerrar el Bloque 1 | diciembre de 2027 | M16 · marzo de 2028 | ≈ 3 meses |
+| OAuth *client credentials* (Entra ID), app role `Tenants.Provision` | política en F4; app registrada en F12a | enero de 2028 | M13 · enero de 2028 | justa |
+| Despliegue público en Azure | F12a (primera del Bloque 2) | enero de 2028 | M13 · enero de 2028 | justa |
+| Outbox | F7 (adelantada) | febrero de 2028 | M13 · enero de 2028 | ≈ −1 mes |
+| Service Bus + Function de uso mensual → `Usage__c` | F12b (adelantada) | marzo de 2028 | M13 · enero de 2028 | ≈ −2 meses |
+| Despliegue automático con OIDC | F12 paso 8 | abril de 2028 | M16 · marzo de 2028 | ≈ −1 mes |
+
+**Inicio del Bloque 2, en este orden:**
+
+| Fase | Horas | Termina (estimado) | Entregable |
+| --- | --- | --- | --- |
+| F12a | 15 | enero de 2028 | Dockerfile (adelantado de F10), Container Apps con URL pública HTTPS, Managed Identity, Key Vault, App Insights, `UseForwardedHeaders`; app de Salesforce registrada en Entra con `Tenants.Provision`; despliegue con Bicep desde la PC |
+| F7 | 12 | febrero de 2028 | auditoría + Outbox + dispatcher + registro de accesos (MAU); Salesforce prueba el aprovisionamiento real en su M13 |
+| F12b | 10 | marzo de 2028 | Service Bus (cola) + Function isolated: uso mensual por tenant → upsert de `Usage__c` |
+| F10 + F12 paso 8 | 8 | abril de 2028 | escaneos en el CI; GitHub Actions con OIDC despliega a Azure |
+| resto | — | 2028 en adelante | F8, F9, F11, resto de F12, A3–A6, como estaba |
+
+**Brecha:** el envío de uso queda listo unos 2 meses después de que Salesforce llegue al M13. Recomendado: el M13 hace
+primero el aprovisionamiento y deja el envío de uso para cuando F12b esté lista, con el mock hasta entonces. Si la
+brecha importa, los viernes de ese tramo van a OrderFlow; otra opción es recortar F7 a solo Outbox (la auditoría
+después).
+
+**Diseño del envío de uso** (se confirma en el ADR de F12b):
+1. **Cierre mensual:** un job (`BackgroundService` con `TimeProvider`, día 1 de cada mes) cuenta órdenes y usuarios
+   activos por tenant y escribe un evento `TenantUsageReported` en el Outbox con la llave `<TenantId>-<yyyy-MM>`.
+2. **Despacho:** el dispatcher del Outbox lo publica en la cola `usage-reported` de Service Bus.
+3. **Function** (trigger de Service Bus, Managed Identity hacia Service Bus): upsert en `Usage__c` por External ID con
+   la misma llave; reintentos y mensajes duplicados no crean registros nuevos.
+4. **Credencial hacia Salesforce:** External Client App con *client credentials*; el secreto vive en Key Vault, porque
+   Salesforce no acepta Managed Identity.
+
+**Costo (se decide en los ADR de F12a y F12b; verificar precios vigentes antes de desplegar):**
+- Service Bus **Basic** solo tiene colas; los topics requieren Standard, con cargo base mensual que no cabe en el
+  presupuesto de 10 USD. Con un solo consumidor basta una cola.
+- Imágenes en GitHub Container Registry (gratis para paquetes públicos) en lugar de Azure Container Registry, que cobra
+  por día.
+- Container Apps y Functions Flex Consumption tienen nivel gratuito mensual.
+
+**Rutas:** la guía de la API pone la administración en `/api/admin/...`. El curso de Salesforce usa
+`POST /api/admin/tenants` y `GET /api/admin/tenants/{id}/status`, no `/api/tenants`.
+
+**Contrato acordado con ConsultPro (2026-11-20).** Lo implementa F4 (alta y estado) y F12b (uso). Cambiarlo rompe
+la integración: se versiona como cualquier contrato público (guía de la API, sección 8).
+
+| # | Tema | Acuerdo |
+| --- | --- | --- |
+| 1 | `Idempotency-Key` | Salesforce envía el Id de 18 caracteres de `Tenant__c`. Misma clave y mismo cuerpo → **la respuesta original** (mismo código 201/202, mismo body y `Location`), sin crear nada. Misma clave con otro cuerpo → **422** (`idempotency-key-reused`). Slug ocupado por otra clave → **409** (`tenant-slug-taken`). Dos requests simultáneos con la misma clave: el índice único resuelve la carrera y el segundo recibe la respuesta original. La clave se guarda para siempre en `ExternalReference` (no expira, a diferencia de la de órdenes). |
+| 2 | Respuesta del alta | Dedicado → **202**; compartido → **201** con estado `Active` (no hay que sondear). Ambos con body `{ tenantId, slug, status }` y `Location: /api/admin/tenants/{id}/status`. `tenantId` es el `PublicId` del tenant (ADR-019): un GUID en texto de 36 caracteres; el `Id` int interno nunca sale de la API. **Salesforce, el Outbox y cualquier integración referencian solo ids públicos:** si un tenant pasa de la base compartida a una dedicada, los ids internos de sus datos cambian y el `PublicId` no. Excepción registrada en la guía de la API: para el alta de tenants, `Location` apunta al estado del tenant, no a `/api/v1/operations/{id}`. |
+| 3 | Estados | `Requested`, `Provisioning`, `Active`, `Failed`, con ese texto exacto (enum serializado con `JsonStringEnumConverter`, sin política de nombres). Más adelante existe `Inactive` (tenant desactivado); Salesforce debe tolerar valores que no conoce. En `Failed`: `failure: { code, message }` con un mensaje seguro (sin detalles de SQL) y el `traceId` para soporte; el detalle completo va a los logs. |
+| 4 | Tiempo máximo | OrderFlow garantiza un estado terminal (`Active` o `Failed`) en **45 minutos** o menos: si el aprovisionamiento dedicado no termina, se marca `Failed` con `code = provisioning-timeout`. Así la ventana de sondeo de Salesforce (cada 5 min, 12 intentos) siempre ve el final. El tiempo real se mide en F4 y se documenta. Mientras no es terminal, la respuesta lleva `Retry-After` en segundos, nunca mayor a 600: Salesforce lo usa como retraso del sondeo con un tope de 10 minutos. |
+| 5 | Uso mensual | La Function hace `PATCH /services/data/vXX.X/sobjects/Usage__c/Usage_Key__c/{TenantId}-{yyyy-MM}` con `Tenant__r: { External_Tenant_Id__c }` en cada upsert, `Period__c` (fecha `yyyy-MM-01`), `Orders_Count__c`, `Active_Users__c` (MAU: usuarios con al menos un acceso en el mes) y `Licensed_Users__c` (usuarios habilitados al cierre del mes). `External_Tenant_Id__c` es Text(36), External ID único. Versión de la API de Salesforce fija en configuración. **Un campo sin dato se omite del JSON, nunca se manda `null`:** en el upsert de Salesforce un `null` borra el valor existente, y un reenvío podría eliminar un dato bueno (serializador de la Function con `JsonIgnoreCondition.WhenWritingNull`, solo para este payload). Si `Active_Users__c` falta, Salesforce factura con `Licensed_Users__c`. Credencial: External Client App con *client credentials* (se crea en M13), secreto en Key Vault. |
+| 6 | Callback a Salesforce | Candidata, no prioritaria: al quedar `Active` o `Failed`, un evento del Outbox → Service Bus → Function publica un Platform Event en Salesforce. Reutiliza la infraestructura de F12b; se decide después de F12b. |
+
+**Confirmado por Salesforce (2026-11-20):** `Period__c` es Date; dos campos de usuarios (MAU y habilitados); el
+master-detail `Usage__c → Tenant__c` tendrá *Allow reparenting* y una validation rule que bloquea cambios reales de
+padre (se verifica en M13); de acuerdo con los 45 minutos, el 201 para compartidos y el callback después de F12b.
+
+**Consecuencia para OrderFlow (MAU):** contar usuarios con al menos un acceso en el mes exige registrar los accesos.
+En F7 se agrega una tabla del catálogo `UserMonthlyAccess` (PK `UserId` + mes, con `TenantId`) que un middleware
+después de la autenticación llena una vez por usuario y mes (caché en memoria para no escribir en cada request). Debe
+estar en producción **antes** del primer mes que se reporte. Regla acordada: un mes sin registro completo de accesos
+se reporta con `Active_Users__c` omitido (Salesforce factura con `Licensed_Users__c`); el primer MAU completo es el
+primer mes calendario entero después de desplegar F7 (estimado: marzo de 2028).
 
 ## 7. El proyecto como portafolio
 

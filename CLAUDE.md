@@ -98,9 +98,13 @@ usa herramientas sobre los services (nunca SQL), aislamiento por tenant, el domi
 escrituras, rate limiting y métricas de tokens, proveedor intercambiable con `Microsoft.Extensions.AI`. El alcance se
 decide con un ADR al llegar a la fase.
 
-## Agentes disponibles (en `~/.claude/agents`)
-Útiles aquí: `api-reviewer`, `db-reviewer` (contra las bases `OrderFlowCF_*` y para comparar con las de referencia),
-`verifier`, `docs-keeper`. **`db-fixer` no se usa en este repo:** los cambios de esquema van siempre por migración.
+## Agentes disponibles
+- **Del proyecto (`.claude/agents/`):** `database-architect`, adaptado a OrderFlow (SQL Server/Azure SQL, EF Core,
+  RLS con `SESSION_CONTEXT`, Testcontainers, modo mentoría: solo genera código con `genera`). Diseña y revisa esquema
+  y migraciones.
+- **De usuario (`~/.claude/agents`, hoy no instalados en esta máquina):** `api-reviewer`, `db-reviewer` (contra las
+  bases `OrderFlowCF_*` y para comparar con las de referencia), `verifier`, `docs-keeper`.
+- **`db-fixer` no se usa en este repo:** los cambios de esquema van siempre por migración.
 
 ## Prohibido
 - Modificar las bases de referencia o ejecutar DDL fuera de migraciones.

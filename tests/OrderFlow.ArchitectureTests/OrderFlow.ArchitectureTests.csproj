@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -24,6 +24,7 @@
     <ProjectReference Include="..\..\src\OrderFlow.Infrastructure\OrderFlow.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\OrderFlow.Composition\OrderFlow.Composition.csproj" />
     <ProjectReference Include="..\..\src\OrderFlow.Api\OrderFlow.Api.csproj" />
+    <ProjectReference Include="..\..\src\OrderFlow.SharedKernel\OrderFlow.SharedKernel.csproj" />
   </ItemGroup>
 
 </Project>
